@@ -1,0 +1,117 @@
+---
+- name: Ensure app directory exists
+  ansible.builtin.file:
+    path: "{{ lms_app_dir }}"
+    state: directory
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0755"
+
+- name: Ensure .ssh directory
+  ansible.builtin.file:
+    path: "{{ lms_home }}/.ssh"
+    state: directory
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0700"
+
+- name: Install deploy SSH key for GitHub
+  ansible.builtin.copy:
+    src: "{{ lms_deploy_key_local_path }}"
+    dest: "{{ lms_home }}/.ssh/id_ed25519"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: SSH config for github.com
+  ansible.builtin.copy:
+    dest: "{{ lms_home }}/.ssh/config"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0600"
+    content: |
+      Host github.com
+        HostName github.com
+        User git
+        IdentityFile ~/.ssh/id_ed25519
+        IdentitiesOnly yes
+
+- name: Add github.com to known_hosts
+  ansible.builtin.known_hosts:
+    name: github.com
+    key: "{{ lookup('pipe', 'ssh-keyscan -t ed25519 github.com 2>/dev/null | head -1') }}"
+    path: "{{ lms_home }}/.ssh/known_hosts"
+    state: present
+
+- name: known_hosts ownership
+  ansible.builtin.file:
+    path: "{{ lms_home }}/.ssh/known_hosts"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0644"
+
+- name: Clone or update LMS repository
+  ansible.builtin.git:
+    repo: "{{ lms_repo_url }}"
+    dest: "{{ lms_app_dir }}"
+    version: "{{ lms_repo_branch }}"
+    accept_hostkey: true
+    key_file: "{{ lms_home }}/.ssh/id_ed25519"
+  become_user: "{{ lms_user }}"
+
+- name: Fix ownership of app tree
+  ansible.builtin.file:
+    path: "{{ lms_app_dir }}"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    recurse: true
+
+- name: Copy production .env
+  ansible.builtin.copy:
+    src: files/.env.production
+    dest: "{{ lms_app_dir }}/.env"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0600"
+  when: copy_env_from_local | lower in ['yes', 'y', 'true', '1']
+
+- name: Copy optional lab-runner env
+  ansible.builtin.copy:
+    src: files/.env.lab-password
+    dest: "{{ lms_app_dir }}/.env.lab-password"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0600"
+  ignore_errors: true
+
+- name: Build container images
+  ansible.builtin.command:
+    cmd: docker compose build
+    chdir: "{{ lms_app_dir }}"
+  become_user: "{{ lms_user }}"
+  environment:
+    HOME: "{{ lms_home }}"
+  async: 3600
+  poll: 30
+
+- name: Start LMS stack
+  ansible.builtin.command:
+    cmd: docker compose up -d
+    chdir: "{{ lms_app_dir }}"
+  become_user: "{{ lms_user }}"
+  environment:
+    HOME: "{{ lms_home }}"
+
+- name: Install systemd unit for docker compose
+  ansible.builtin.template:
+    src: verventech-lms.service.j2
+    dest: /etc/systemd/system/verventech-lms.service
+    mode: "0644"
+
+- name: Reload systemd and enable LMS service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    name: verventech-lms
+    enabled: true
+    state: started

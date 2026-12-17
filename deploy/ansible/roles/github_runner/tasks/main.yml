@@ -1,0 +1,28 @@
+---
+- name: Ensure runner directory exists
+  ansible.builtin.file:
+    path: "{{ github_runner_dir }}"
+    state: directory
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0755"
+
+- name: Write runner .env (token)
+  ansible.builtin.copy:
+    dest: "{{ github_runner_dir }}/.env"
+    owner: "{{ lms_user }}"
+    group: "{{ lms_user }}"
+    mode: "0600"
+    content: |
+      RUNNER_TOKEN={{ github_runner_registration_token }}
+      RUNNER_LABELS={{ github_runner_labels }}
+      RUNNER_NAME={{ ansible_hostname }}-lms
+  no_log: true
+
+- name: Start GitHub Actions runner container
+  ansible.builtin.command:
+    cmd: docker compose -f docker-compose.runner.yml up -d
+    chdir: "{{ github_runner_dir }}"
+  become_user: "{{ lms_user }}"
+  environment:
+    HOME: "{{ lms_home }}"

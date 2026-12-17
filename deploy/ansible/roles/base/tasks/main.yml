@@ -1,0 +1,77 @@
+---
+- name: Refresh apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - git
+      - jq
+      - python3-pip
+      - rsync
+      - ufw
+      - unzip
+      - software-properties-common
+    state: present
+
+- name: Set timezone
+  ansible.builtin.command: timedatectl set-timezone {{ timezone | default('Asia/Kolkata') }}
+  changed_when: true
+
+- name: Create LMS user
+  ansible.builtin.user:
+    name: "{{ lms_user }}"
+    shell: /bin/bash
+    create_home: true
+    groups: sudo
+    append: true
+    password: >-
+      {{ lms_unix_password | password_hash('sha512')
+         if (lms_unix_password | default('') | length > 0) else omit }}
+
+- name: Allow LMS user passwordless docker-related sudo (optional maintenance)
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/{{ lms_user }}-compose"
+    mode: "0440"
+    content: |
+      {{ lms_user }} ALL=(ALL) NOPASSWD: /usr/bin/systemctl * verventech-lms
+    validate: "visudo -cf %s"
+
+- name: UFW defaults
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming
+
+- name: UFW allow SSH
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+- name: UFW allow HTTP and HTTPS
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop:
+    - "80"
+    - "443"
+
+- name: UFW allow LiveKit TCP fallback
+  community.general.ufw:
+    rule: allow
+    port: "7881"
+    proto: tcp
+
+- name: UFW allow LiveKit UDP range
+  community.general.ufw:
+    rule: allow
+    port: "50000:50100"
+    proto: udp
