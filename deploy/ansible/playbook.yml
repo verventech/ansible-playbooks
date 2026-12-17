@@ -87,6 +87,22 @@
         - not env_prod_stat.stat.exists
       run_once: true
 
+    - name: Ensure app directory exists for .env.lab-password placeholder
+      ansible.builtin.file:
+        path: "{{ lms_app_dir }}"
+        state: directory
+        mode: "0755"
+      become: true
+
+    - name: Ensure .env.lab-password exists on VM so docker compose starts
+      ansible.builtin.file:
+        path: "{{ lms_app_dir }}/.env.lab-password"
+        state: touch
+        mode: "0600"
+        modification_time: preserve
+        access_time: preserve
+      become: true
+
   roles:
     - role: base
     - role: docker
