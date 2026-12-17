@@ -85,6 +85,31 @@
     mode: "0600"
   ignore_errors: true
 
+# Legacy role: default playbook.yml uses GHCR pull (post_tasks), not this role.
+# When invoking this role directly, set lms_use_ghcr_pull: true to skip local build.
+
+- name: Log in to GHCR (when credentials provided)
+  ansible.builtin.command:
+    cmd: "docker login {{ ghcr_registry | default('ghcr.io') }} -u {{ ghcr_username }} --password-stdin"
+    stdin: "{{ ghcr_token }}"
+  become_user: "{{ lms_user }}"
+  environment:
+    HOME: "{{ lms_home }}"
+  no_log: true
+  when:
+    - lms_use_ghcr_pull | default(false) | bool
+    - ghcr_username | default('') | length > 0
+    - ghcr_token | default('') | length > 0
+
+- name: Pull pre-built images from GHCR
+  ansible.builtin.command:
+    cmd: docker compose pull
+    chdir: "{{ lms_app_dir }}"
+  become_user: "{{ lms_user }}"
+  environment:
+    HOME: "{{ lms_home }}"
+  when: lms_use_ghcr_pull | default(false) | bool
+
 - name: Build container images
   ansible.builtin.command:
     cmd: docker compose build
@@ -94,6 +119,7 @@
     HOME: "{{ lms_home }}"
   async: 3600
   poll: 30
+  when: not (lms_use_ghcr_pull | default(false) | bool)
 
 - name: Start LMS stack
   ansible.builtin.command:

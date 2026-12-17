@@ -1,8 +1,9 @@
 ---
-# Provision Ubuntu LMS VM + Docker + app + optional GitHub Actions runner.
+# Provision Ubuntu LMS VM + Docker + pull GHCR images + optional GitHub Actions runner.
+# Images are built in GitHub Actions (CI publish job) and pulled on the VM — no local compose build.
 # See docs/sop-lms-vm-github-actions.md
 
-- name: Verventech LMS VM bootstrap
+- name: Verventech LMS VM bootstrap (GHCR pull mode)
   hosts: all
   gather_facts: true
 
@@ -14,6 +15,7 @@
     lms_repo_branch: main
     github_runner_dir: "{{ lms_app_dir }}/deploy/runner"
     github_runner_image: "ghcr.io/actions/actions-runner:latest"
+    ghcr_registry: "ghcr.io"
 
   vars_prompt:
     - name: lms_deploy_key_local_path
@@ -34,9 +36,21 @@
       private: false
       default: "yes"
 
+    - name: ghcr_username
+      prompt: |
+        GitHub username for GHCR login (leave empty if GHCR packages are public)
+      private: false
+      default: ""
+
+    - name: ghcr_token
+      prompt: |
+        GitHub PAT with read:packages scope (leave empty if GHCR packages are public)
+      private: true
+      default: ""
+
     - name: github_runner_registration_token
       prompt: |
-        GitHub Actions runner registration token (repo Settings → Actions → Runners → New).
+        GitHub Actions runner registration token (repo Settings -> Actions -> Runners -> New).
         Leave empty to SKIP runner install.
       private: true
       default: ""
@@ -80,32 +94,163 @@
     - name: Fail if .env.production missing but copy requested
       ansible.builtin.fail:
         msg: >
-          Create {{ playbook_dir }}/files/.env.production from repo .env.example
-          (see docs/sop-lms-vm-github-actions.md §2.3)
+          Create {{ playbook_dir }}/files/.env.production from files/.env.production.example
+          (see docs/sop-lms-vm-github-actions.md)
       when:
         - copy_env_from_local | lower in ['yes', 'y', 'true', '1']
         - not env_prod_stat.stat.exists
       run_once: true
 
-    - name: Ensure app directory exists for .env.lab-password placeholder
+  roles:
+    - role: base
+    - role: docker
+
+  post_tasks:
+    - name: Ensure app directory exists
       ansible.builtin.file:
         path: "{{ lms_app_dir }}"
         state: directory
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
         mode: "0755"
       become: true
+
+    - name: Ensure .ssh directory exists for lms user
+      ansible.builtin.file:
+        path: "{{ lms_home }}/.ssh"
+        state: directory
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
+        mode: "0700"
+      become: true
+
+    - name: Copy GitHub deploy private key to VM
+      ansible.builtin.copy:
+        src: "{{ lms_deploy_key_local_path }}"
+        dest: "{{ lms_home }}/.ssh/id_ed25519"
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
+        mode: "0600"
+      become: true
+      no_log: true
+
+    - name: SSH config for github.com
+      ansible.builtin.copy:
+        dest: "{{ lms_home }}/.ssh/config"
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
+        mode: "0600"
+        content: |
+          Host github.com
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/id_ed25519
+            IdentitiesOnly yes
+      become: true
+
+    - name: Add github.com to known_hosts for lms user
+      ansible.builtin.known_hosts:
+        path: "{{ lms_home }}/.ssh/known_hosts"
+        name: github.com
+        key: "{{ lookup('pipe', 'ssh-keyscan -t ed25519 github.com 2>/dev/null | head -1') }}"
+        state: present
+      become: true
+      become_user: "{{ lms_user }}"
+
+    - name: Clone or update LMS repository
+      ansible.builtin.git:
+        repo: "{{ lms_repo_url }}"
+        dest: "{{ lms_app_dir }}"
+        version: "{{ lms_repo_branch }}"
+        accept_hostkey: true
+        key_file: "{{ lms_home }}/.ssh/id_ed25519"
+      become: true
+      become_user: "{{ lms_user }}"
+
+    - name: Fix ownership of app tree
+      ansible.builtin.file:
+        path: "{{ lms_app_dir }}"
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
+        recurse: true
+      become: true
+
+    - name: Copy production .env to VM
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/files/.env.production"
+        dest: "{{ lms_app_dir }}/.env"
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
+        mode: "0600"
+      become: true
+      when: copy_env_from_local | lower in ['yes', 'y', 'true', '1']
+
+    - name: Copy optional lab-runner .env.lab-password from control machine
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/files/.env.lab-password"
+        dest: "{{ lms_app_dir }}/.env.lab-password"
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
+        mode: "0600"
+      become: true
+      ignore_errors: true
 
     - name: Ensure .env.lab-password exists on VM so docker compose starts
       ansible.builtin.file:
         path: "{{ lms_app_dir }}/.env.lab-password"
         state: touch
+        owner: "{{ lms_user }}"
+        group: "{{ lms_user }}"
         mode: "0600"
         modification_time: preserve
         access_time: preserve
       become: true
 
-  roles:
-    - role: base
-    - role: docker
-    - role: lms_app
-    - role: github_runner
+    - name: Log in to GitHub Container Registry (GHCR) as lms user
+      ansible.builtin.command:
+        cmd: "docker login {{ ghcr_registry }} -u {{ ghcr_username }} --password-stdin"
+        stdin: "{{ ghcr_token }}"
+      become: true
+      become_user: "{{ lms_user }}"
+      no_log: true
+      when:
+        - ghcr_username | length > 0
+        - ghcr_token | length > 0
+
+    - name: Pull pre-built LMS images from GHCR (no local build)
+      ansible.builtin.command:
+        cmd: docker compose pull
+        chdir: "{{ lms_app_dir }}"
+      become: true
+      become_user: "{{ lms_user }}"
+      environment:
+        HOME: "{{ lms_home }}"
+
+    - name: Start LMS stack from pulled images
+      ansible.builtin.command:
+        cmd: docker compose up -d
+        chdir: "{{ lms_app_dir }}"
+      become: true
+      become_user: "{{ lms_user }}"
+      environment:
+        HOME: "{{ lms_home }}"
+
+    - name: Install systemd unit for docker compose
+      ansible.builtin.template:
+        src: roles/lms_app/templates/verventech-lms.service.j2
+        dest: /etc/systemd/system/verventech-lms.service
+        mode: "0644"
+      become: true
+
+    - name: Reload systemd and enable LMS service
+      ansible.builtin.systemd:
+        daemon_reload: true
+        name: verventech-lms
+        enabled: true
+        state: started
+      become: true
+
+    - name: Install and start GitHub Actions runner (if token provided)
+      ansible.builtin.include_role:
+        name: github_runner
       when: github_runner_registration_token | length > 0
