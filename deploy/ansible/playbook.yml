@@ -19,7 +19,7 @@
     - name: lms_deploy_key_local_path
       prompt: |
         Absolute path on THIS machine to the GitHub deploy key PRIVATE key
-        (e.g. /Users/you/.ssh/verventech_lms_deploy)
+        (e.g. /home/verventech/.ssh/verventech_lms_deploy)
       private: false
 
     - name: lms_unix_password
@@ -47,6 +47,13 @@
       default: "self-hosted,linux,x64,lms"
 
   pre_tasks:
+    - name: Ensure acl is installed for becoming unprivileged user (lms)
+      ansible.builtin.apt:
+        name: acl
+        state: present
+        update_cache: true
+      become: true
+
     - name: Require deploy key file on control machine
       ansible.builtin.stat:
         path: "{{ lms_deploy_key_local_path }}"
